@@ -5,42 +5,25 @@ from openai import OpenAI, OpenAIError
 from dotenv import load_dotenv
 import datetime
 import enum
-
+#tool scoping 
+from tools.tools import WIKI_TOOLS, RELEVANCE_TOOLS, COVERAGE_TOOLS
 
 load_dotenv()
 openai_client = OpenAI(api_key=os.getenv("llm_key"), base_url="https://api.deepseek.com")
 
 
-class Action(enum.Enum):
-    IGNORE = "ignore"
-    CREATE = "create"
-    UPDATE = "update"
-    APPEND = "append"
-    REPLACE = "replace"
+class WikiAction(enum.Enum):
+    #actions the LLM can perform on the wiki, values mapped to WIKI_TOOLS names
+    CREATE = "create_wiki_page"
+    ADD_SECTION = "add_section"
+    EDIT_SECTION = "edit_section"
     DELETE_SECTION = "delete_section"
-    DELETE_FILE = "delete_file"
-
-def extract_json_object(text):
-    match = re.search(r"\{[\s\S]*\}", text)
-    if not match:
-        return None
-    raw_json = match.group(0)
-    try:
-        return json.loads(raw_json)
-    except json.JSONDecodeError:
-        try:
-            # fallback: remove trailing commas and retry
-            cleaned = re.sub(r",\s*([}\]])", r"\1", raw_json)
-            return json.loads(cleaned)
-        except Exception:
-            return None
+    DELETE_FILE = "delete_wiki_page"
 
 def slugify(text):
     slug = re.sub(r"[^a-zA-Z0-9- ]", "", text).strip().lower()
     slug = re.sub(r"\s+", "-", slug)
     return slug or "page"
-
-# --- i/o ---
 
 class RawOperations:
     def __init__(self, raw_path, processed_path):
@@ -158,20 +141,27 @@ class WikiOperations:
                 pass
         return contents
 
-# --- llm ---
-
 class LLMInterface:
     def __init__(self):
         self.client = openai_client
         self.llm_model = "deepseek-chat"
 
-    def get_response(self, query):
+    def get_response(self, query, TOOLS):
         try:
             response = self.client.chat.completions.create(
+                tools=TOOLS if TOOLS else None,
                 model=self.llm_model,
                 messages=[{"role": "user", "content": query}],
                 temperature=0.0
             )
+            if TOOLS:
+                if response.choices and len(response.choices) > 0:
+                    message = response.choices[0].message
+                    if message.tool_calls and len(message.tool_calls) > 0:
+                        tool_calls = message.tool_calls
+                        return tool_calls
+                return None
+            
             if response.choices and len(response.choices) > 0:
                 return response.choices[0].message.content
             else:
@@ -181,40 +171,42 @@ class LLMInterface:
         except Exception as e:
             return f"Unexpected error: {e}"
     
-# --- orchestration ---
-
 class LLMWiki:
     def __init__(self, raw_ops, wiki_ops, llm_interface):
         self.raw_ops = raw_ops
         self.wiki_ops = wiki_ops
         self.llm_interface = llm_interface
         
-    def user_query(self, question):
+    def get_relevant_filenames(self, context):
         wiki_index = self.wiki_ops.read_wiki_index()
-
-        #step 1 - find relevant pages from the index
         relevance_prompt = (
-            f"Question: {question}\n"
+            f"Context: {context}\n"
             f"Wiki Index: {wiki_index}\n"
-            "Based on the page titles in the wiki index, identify which pages are most likely to contain relevant information. "
-            "Return valid JSON with key: relevant_filenames (list of filenames from the index)."
+            "Based on the page titles in the wiki index, identify which pages are likely to contain relevant information. "
         )
-        result_json = extract_json_object(self.llm_interface.get_response(relevance_prompt)) or {}
-        relevant_filenames = result_json.get("relevant_filenames", [])
 
-        #step 2 - load pages and check coverage against actual content
+        relevant_files_tool = self.llm_interface.get_response(relevance_prompt, RELEVANCE_TOOLS)
+        args = json.loads(relevant_files_tool[0].function.arguments)
+        relevant_filenames = args.get("files")
+        return relevant_filenames
+    
+    def user_query(self, question):
+        #step 1: find relevant pages from the wiki index
+        relevant_filenames = self.get_relevant_filenames(question)
+
+        #step 2: load page contents and check coverage to answer user query
         page_contents = self.wiki_ops.read_pages(relevant_filenames)
         coverage_prompt = (
             f"Question: {question}\n\n"
             f"Wiki Content:\n{page_contents}\n\n"
-            "Based on the actual wiki content above, can this question be answered? "
-            "Return valid JSON with keys: coverage (YES or NO) and answer (the answer if YES, empty string if NO)."
+            "Based on the wiki content above, can this question be answered? "
         )
-        result_json = extract_json_object(self.llm_interface.get_response(coverage_prompt)) or {}
-        coverage_check = result_json.get("coverage", "").strip().upper()
-        answer = result_json.get("answer", "").strip()
-
-        if coverage_check == "NO" or not answer:
+        coverage_tool = self.llm_interface.get_response(coverage_prompt, COVERAGE_TOOLS)
+        args = json.loads(coverage_tool[0].function.arguments)
+        coverage_check = args.get("coverage")
+        answer = args.get("answer")
+        
+        if not coverage_check:
             timestamp = datetime.datetime.now().strftime("%Y%m%d%H%M%S")
             filename = f"question_{timestamp}.md"
             self.raw_ops.write_raw(
@@ -222,7 +214,6 @@ class LLMWiki:
                 filename
             )
             return f"I don't have sufficient information in the wiki to fully answer your question. I've saved it for content generation.\n\nRelevant pages found: {relevant_filenames}"
-
         return answer
 
     def _append_section(self, existing_content, section_title, section_body):
@@ -252,63 +243,42 @@ class LLMWiki:
             print(f"Processing {filename}")
             raw_content = self.raw_ops.read_raw(filename)
 
-            # call 1 - find which existing pages are relevant to this raw content
-            relevance_prompt = (
-                "Return only valid JSON.\n"
-                "Given the wiki index and raw content below, list which existing wiki pages are relevant and may need to be created or updated.\n"
-                "Return JSON with key 'relevant_filenames' containing a list of filenames from the index (e.g. ['karim.md', 'thoughts.md']).\n"
-                "Wiki Index:\n" + wiki_index + "\n\n"
-                "Raw Content:\n" + raw_content
-            )
-            relevance_text = self.llm_interface.get_response(relevance_prompt)
-            relevance_json = extract_json_object(relevance_text) or {}
-            relevant_filenames = relevance_json.get("relevant_filenames", [])
+            # call 1 find which existing pages are relevant to this raw content
+            relevant_filenames = self.get_relevant_filenames(raw_content)
             page_contents = self.wiki_ops.read_pages(relevant_filenames)
 
-            # call 2 - get full list of actions with content
-            actions_prompt = (
-                "Return only valid JSON.\n"
+            # call 2 get list of wiki tool_calls
+            tools_prompt = (
                 "This is a personal knowledge wiki. All content including thoughts, observations, and reflections is valuable.\n"
                 "Analyze the raw content and decide what wiki changes are needed. A single raw file may contain multiple topics.\n"
-                "Return a JSON object with an 'actions' key containing a list of action objects.\n"
-                "Valid actions: create, update, append, replace, delete_section, delete_file, ignore.\n"
-                "Each action must include: action, target_page, target_section, content, reason.\n"
                 "The relevant page contents are provided — always include the full content to add in each action.\n"
                 "Wiki Index:\n" + wiki_index + "\n\n"
                 "Relevant Page Contents:\n" + page_contents + "\n\n"
                 "Raw Content:\n" + raw_content
             )
-            recommendation_text = self.llm_interface.get_response(actions_prompt)
-            print(f"LLM recommendation for {filename}: {recommendation_text}")
-            recommendation = extract_json_object(recommendation_text)
-            if not recommendation:
-                print(f"Invalid JSON from LLM for {filename}: {recommendation_text}")
+            wiki_tool_calls = self.llm_interface.get_response(tools_prompt, WIKI_TOOLS)
+            print(f"LLM recommendation for {filename}: {wiki_tool_calls}")
+            
+            if not wiki_tool_calls:
+                print(f"No useful content for Wiki ingestion: {filename}")
                 self.raw_ops.move_to_processed(filename)
                 continue
 
-            actions = recommendation.get("actions", [])
-            if not actions:
-                print(f"No actions returned for {filename}")
-                self.raw_ops.move_to_processed(filename)
-                continue
-
-            for rec in actions:
-                action = rec.get("action", "ignore").lower()
-                page_title = rec.get("target_page") or rec.get("page")
-                section_title = rec.get("target_section") or rec.get("section")
-                content_to_add = rec.get("content") or ""
+            for tool_call in wiki_tool_calls:
+                args = json.loads(tool_call.function.arguments)#turn JSON to dict, arguments = properties defined in tools.py
+                action = tool_call.function.name#function name defined in tools.py which maps to action enum
+                page_title = args.get("target_page")
+                section_title = args.get("target_section")
+                content_to_add = args.get("content")
+                if args.get("action_type"):
+                    action = args.get("action_type")
 
                 print(f"Action: {action}, Page: {page_title}, Section: {section_title}")
+                
+                #convert to ENUM type so '==' correctly compares
+                action = WikiAction(action)
 
-                try:
-                    action_enum = Action(action)
-                except ValueError:
-                    print(f"Unknown action '{action}': {rec.get('reason', '')}")
-                    continue
-
-                if action_enum == Action.IGNORE:
-                    print(f"Ignoring: {rec.get('reason', 'no reason provided')}")
-                elif action_enum == Action.DELETE_FILE:
+                if action == WikiAction.DELETE_FILE:
                     if not page_title:
                         print("No page specified for delete_file")
                         continue
@@ -317,14 +287,16 @@ class LLMWiki:
                     self.wiki_ops.remove_from_index(page_name)
                     existing_pages.pop(page_title.lower(), None)
                     print(f"Deleted page: {page_name}")
-                elif action_enum == Action.DELETE_SECTION:
+
+                elif action == WikiAction.DELETE_SECTION:
                     if not page_title or not section_title:
                         print("No page or section specified for delete_section")
                         continue
                     page_name = existing_pages.get(page_title.lower(), slugify(page_title) + ".md")
                     self.wiki_ops.delete_section(page_name, section_title)
                     print(f"Deleted section '{section_title}' from {page_name}")
-                elif action_enum == Action.CREATE:
+
+                elif action == WikiAction.CREATE:
                     page_title = page_title or "new page"
                     page_name = slugify(page_title) + ".md"
                     page_content = f"# {page_title}\n\n"
@@ -336,16 +308,19 @@ class LLMWiki:
                     self.wiki_ops.add_page_to_index(page_title, page_name)
                     existing_pages[page_title.lower()] = page_name
                     print(f"Created new page: {page_name}")
-                elif action_enum in {Action.UPDATE, Action.APPEND, Action.REPLACE}:
+
+                elif action in {WikiAction.ADD_SECTION, WikiAction.EDIT_SECTION}:
                     if not page_title:
                         print(f"No page specified for update")
                         continue
+
                     if page_title.lower() in existing_pages:
                         page_name = existing_pages[page_title.lower()]
                         print(f"Using existing page: {page_name}")
                     else:
                         page_name = slugify(page_title) + ".md"
                         print(f"Creating new page for update: {page_name}")
+
                     try:
                         existing_content = self.wiki_ops.read_wiki(page_name)
                     except FileNotFoundError:
@@ -353,13 +328,9 @@ class LLMWiki:
                     updated_content = self._append_section(existing_content, section_title, content_to_add)
                     self.wiki_ops.update_file(page_name, updated_content)
                     print(f"Updated page: {page_name}")
-
+                
             self.raw_ops.move_to_processed(filename)
             print(f"Moved {filename} to processed")
-    
-
-
-# --- cli ---
 
 class CLIInterface:
     def __init__(self, wiki):
@@ -431,6 +402,7 @@ class CLIInterface:
         timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         self.wiki.raw_ops.write_raw(note, f"note_{timestamp}.md")
         print("Note saved to raw. Run /process to integrate into the wiki.")
+
 
 if __name__ == "__main__":
     wiki = LLMWiki(
